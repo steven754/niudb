@@ -1,3 +1,4 @@
+mod import;
 use axum::{
     extract::{DefaultBodyLimit, State},
     http::{header, HeaderMap, StatusCode},
@@ -35,6 +36,7 @@ fn fail(status: StatusCode, msg: &str) -> Response {
 async fn driver(data: Value) -> Result<Value, ()> {
     let mut child = Command::new("python3")
         .arg("driver.py")
+        .env_remove("ADMIN_PASSWORD")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .kill_on_drop(true)
@@ -144,6 +146,10 @@ async fn api(State(app): State<Arc<App>>, h: HeaderMap, Json(mut body): Json<Val
             | "tables"
             | "settings"
             | "slow"
+            | "preview"
+            | "importCsv"
+            | "ping"
+            | "features"
     ) {
         return fail(StatusCode::BAD_REQUEST, "未知操作");
     }
@@ -156,6 +162,19 @@ async fn api(State(app): State<Arc<App>>, h: HeaderMap, Json(mut body): Json<Val
     ) && (body["confirm"] != body["id"] || !body["id"].is_string())
     {
         return fail(StatusCode::BAD_REQUEST, "请确认目标名称");
+    }
+    if action == "features" {
+        return Json(json!({"hosting":std::env::var("ENABLE_DOCKER").is_ok_and(|v| v=="1")}))
+            .into_response();
+    }
+    if action == "importCsv" {
+        match import::parse(body["csv"].as_str().unwrap_or("")) {
+            Ok(v) => {
+                body["batch"] = v;
+                body["csv"] = Value::Null
+            }
+            Err(msg) => return fail(StatusCode::BAD_REQUEST, msg),
+        }
     }
     body["actor"] = json!(user);
     let subject = body["id"].as_str().unwrap_or("").to_owned();
@@ -187,11 +206,21 @@ async fn main() {
             call(json!({"action":"tick","actor":"scheduler"})).await;
         }
     });
-    let router=Router::new().route("/health",get(||async{"ok"})).route("/api",post(api)).fallback_service(tower_http::services::ServeDir::new("ui/dist"))
- .layer(DefaultBodyLimit::max(8*1024*1024)).layer(axum::middleware::map_response(|mut res:Response|async move{
- res.headers_mut().insert(header::X_FRAME_OPTIONS,"DENY".parse().unwrap());
- res.headers_mut().insert(header::CACHE_CONTROL,"no-store".parse().unwrap());
- res.headers_mut().insert(header::CONTENT_SECURITY_POLICY,"default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; frame-ancestors 'none'".parse().unwrap());res})).with_state(app);
+    let security_headers = axum::middleware::map_response(|mut res: Response| async move {
+        let h = res.headers_mut();
+        h.insert(header::X_FRAME_OPTIONS, "DENY".parse().unwrap());
+        h.insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
+        h.insert(header::X_CONTENT_TYPE_OPTIONS, "nosniff".parse().unwrap());
+        h.insert(header::CONTENT_SECURITY_POLICY,"default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; frame-ancestors 'none'".parse().unwrap());
+        res
+    });
+    let router = Router::new()
+        .route("/health", get(|| async { "ok" }))
+        .route("/api", post(api))
+        .fallback_service(tower_http::services::ServeDir::new("ui/dist"))
+        .layer(DefaultBodyLimit::max(8 * 1024 * 1024))
+        .layer(security_headers)
+        .with_state(app);
     let addr = std::env::var("LISTEN").unwrap_or("127.0.0.1:8099".into());
     axum::serve(tokio::net::TcpListener::bind(addr).await.unwrap(), router)
         .await

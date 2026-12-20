@@ -174,9 +174,67 @@ def operate(s):
     c = client(
         s,
         db
-        if not mg and A in ("query", "tables", "grant", "revoke", "privileges", "slow")
+        if not mg
+        and A
+        in (
+            "query",
+            "tables",
+            "grant",
+            "revoke",
+            "privileges",
+            "slow",
+            "preview",
+            "importCsv",
+        )
         else None,
     )
+    if A == "ping":
+        return dict(version=version(s, c))
+    if A in ("preview", "importCsv"):
+        table = name(P["table"])
+        if A == "preview":
+            if mg:
+                return list(c[db][table].find().limit(100))
+            target = (
+                ('"' + name(P.get("schema") or "public") + '"."' + table + '"')
+                if pg
+                else chr(96) + table + chr(96)
+            )
+            return sql(c, "SELECT * FROM " + target + " LIMIT 100")
+        cols = P["batch"]["columns"]
+        rows = P["batch"]["rows"]
+        if mg:
+            c[db][table].insert_many([dict(zip(cols, row)) for row in rows])
+        else:
+            q = '"' if pg else chr(96)
+            target = (
+                (q + name(P.get("schema") or "public") + q + "." if pg else "")
+                + q
+                + table
+                + q
+            )
+            fields = ",".join(q + field + q for field in cols)
+            stmt = (
+                "INSERT INTO "
+                + target
+                + " ("
+                + fields
+                + ") VALUES ("
+                + ",".join(["%s"] * len(cols))
+                + ")"
+            )
+            if pg:
+                c.autocommit = False
+            else:
+                c.begin()
+            try:
+                with c.cursor() as cur:
+                    cur.executemany(stmt, rows)
+                c.commit()
+            except Exception:
+                c.rollback()
+                raise
+        return {"inserted": len(rows)}
     if A == "overview":
         if mg:
             status = c.admin.command("serverStatus")
@@ -422,7 +480,10 @@ def operate(s):
         "write": "SELECT, SHOW VIEW, INSERT, UPDATE, DELETE",
         "owner": "ALL PRIVILEGES",
     }[role]
-    check("_" not in db, "MySQL 库名含下划线时请在 SQL 工作台核对通配符后授权")
+    if "_" in db:
+        partial = sql(c, "SHOW VARIABLES LIKE 'partial\\_revokes'")
+        if not partial or partial[0]["Value"] != "ON":
+            db = db.replace("_", chr(92) + "_")
     return sql(
         c,
         ("GRANT " if A == "grant" else "REVOKE ")
@@ -699,14 +760,19 @@ def handle():
 
 try:
     result = handle()
-    if actor and A not in (
-        "list",
-        "tick",
-        "audit",
-        "overview",
-        "tables",
-        "backups",
-        "members",
+    if (
+        actor
+        and A != "ping"
+        and A
+        not in (
+            "list",
+            "tick",
+            "audit",
+            "overview",
+            "tables",
+            "backups",
+            "members",
+        )
     ):
         audit(A, ident, "ok")
     print(json.dumps(result, default=str, ensure_ascii=False))

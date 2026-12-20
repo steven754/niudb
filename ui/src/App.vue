@@ -1,9 +1,14 @@
 <script setup lang="ts">
-import { ref, computed, onMounted } from "vue";
+import {
+  ref,
+  computed,
+  onMounted,
+  onBeforeUnmount,
+  defineAsyncComponent,
+} from "vue";
 import { MessagePlugin as msg } from "tdesign-vue-next";
 import {
   ServerIcon,
-  DashboardIcon,
   UsergroupIcon,
   FileIcon,
   LogoutIcon,
@@ -11,6 +16,102 @@ import {
   PlusIcon,
   ChevronRightIcon,
 } from "tdesign-icons-vue-next";
+const Trend = defineAsyncComponent(() => import("./Trend.vue"));
+const trend = ref<{ time: string; count: number }[]>([]),
+  live = ref(false),
+  hosting = ref(false),
+  previewName = ref("");
+const liveStatus = ref<Record<string, string>>({});
+let timer: number;
+function sample(v: any) {
+  const count = Number(v.metrics.connections ?? v.metrics.Threads_connected);
+  if (Number.isFinite(count))
+    trend.value = [
+      ...trend.value.slice(-59),
+      {
+        time: new Date().toLocaleTimeString("zh-CN", { hour12: false }),
+        count,
+      },
+    ];
+}
+async function monitor() {
+  if (!live.value || tab.value !== "概览" || !current.value._id || busy.value)
+    return;
+  const id = current.value._id;
+  try {
+    const v = await request("overview");
+    if (id === current.value._id && tab.value === "概览") {
+      info.value = v;
+      rows.value = v.databases;
+      sample(v);
+    }
+  } catch {
+    live.value = false;
+  }
+}
+async function probe() {
+  for (const s of selected.value) {
+    if (current.value._id || page.value !== "数据库服务") break;
+    try {
+      liveStatus.value[s._id] = "检测中";
+      await request("ping", { id: s._id });
+      liveStatus.value[s._id] = "已连接";
+    } catch {
+      liveStatus.value[s._id] = "不可用";
+    }
+  }
+}
+function exportCSV() {
+  const cell = (v: any) => {
+    let s =
+      typeof v === "object" && v !== null ? JSON.stringify(v) : String(v ?? "");
+    if (typeof v === "string" && /^[\s]*[=+@\-]/.test(s)) s = "'" + s;
+    return '"' + s.replaceAll('"', '""') + '"';
+  };
+  const data = [
+    cols.value,
+    ...visible.value.map((r) => cols.value.map((k) => r[k])),
+  ]
+    .map((row) => row.map(cell).join(","))
+    .join("\r\n");
+  const url = URL.createObjectURL(
+    new Blob(["\uFEFF" + data], { type: "text/csv;charset=utf-8" }),
+  );
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = "export.csv";
+  a.click();
+  URL.revokeObjectURL(url);
+}
+function targetOf(row: any) {
+  return {
+    table: row.table_name || row.TABLE_NAME || row.name,
+    schema: row.table_schema || row.TABLE_SCHEMA || "public",
+  };
+}
+async function preview(row: any) {
+  const target = targetOf(row),
+    id = current.value._id,
+    database = db.value;
+  const v = await request("preview", target);
+  if (
+    id !== current.value._id ||
+    database !== db.value ||
+    tab.value !== "数据库与表"
+  )
+    return;
+  rows.value = v;
+  previewName.value = target.table;
+  filter.value = "";
+}
+async function importFile(e: any) {
+  const file = e.target.files?.[0];
+  e.target.value = "";
+  if (!file) return;
+  if (file.size > 6 * 1024 * 1024) return msg.error("请选择 6 MB 以内的 CSV");
+  form.value.csv = await file.text();
+}
+
 const token = ref(sessionStorage.token || ""),
   user = ref(sessionStorage.user || "admin"),
   pass = ref("");
@@ -93,12 +194,14 @@ const labels: any = {
   stop: "停止实例",
   start: "启动实例",
   backup: "立即备份",
+  importCsv: "导入 CSV",
 };
 const dangerous = [
   "dropUser",
   "dropDb",
   "remove",
   "restore",
+  "importCsv",
   "removeMember",
   "kill",
   "restart",
@@ -162,7 +265,10 @@ async function login() {
 }
 async function home(p = "数据库服务") {
   current.value = {};
+  live.value = false;
+  previewName.value = "";
   page.value = p;
+  if (admin.value) hosting.value = (await request("features")).hosting;
   rows.value = [];
   filter.value = "";
   error.value = "";
@@ -172,6 +278,8 @@ async function home(p = "数据库服务") {
     rows.value = await request(p === "平台成员" ? "members" : "audit");
 }
 async function openService(s: any) {
+  live.value = false;
+  trend.value = [];
   current.value = s;
   db.value = s.db;
   info.value = {};
@@ -179,6 +287,7 @@ async function openService(s: any) {
   await view("概览");
 }
 async function view(t = tab.value) {
+  previewName.value = "";
   tab.value = t;
   filter.value = "";
   error.value = "";
@@ -196,6 +305,7 @@ async function view(t = tab.value) {
     info.value = {};
     info.value = await request("overview");
     rows.value = info.value.databases;
+    sample(info.value);
   } else if (actions[t]) {
     const v = await request(actions[t]);
     rows.value = Array.isArray(v) ? v : [v];
@@ -218,6 +328,7 @@ function open(a: string, row: any = {}) {
     database: db.value,
     role: "read",
     allowed: [],
+    ...targetOf(row),
     file: row.file,
     pid: row.pid || row.ID || row.opid,
     hours: s.schedule?.hours ?? 24,
@@ -282,8 +393,10 @@ function download() {
   URL.revokeObjectURL(u);
 }
 onMounted(() => {
+  timer = window.setInterval(monitor, 15000);
   if (token.value) home();
 });
+onBeforeUnmount(() => clearInterval(timer));
 </script>
 <template>
   <div v-if="!token" class="login">
@@ -326,14 +439,13 @@ onMounted(() => {
           <h1>{{ current._id || page }}</h1>
           <t-tag v-if="current.engine" variant="light" theme="primary">{{
             engines[current.engine]
-          }}</t-tag
-          ><span class="spacer"></span>
+          }}</t-tag><span class="spacer"></span>
           <t-button variant="outline" @click="current._id ? view() : home(page)"
             ><RefreshIcon /> 刷新</t-button
           >
           <template v-if="admin">
             <template v-if="!current._id && page === '数据库服务'"
-              ><t-button variant="outline" @click="open('host')"
+              ><t-button v-if="hosting" variant="outline" @click="open('host')"
                 >创建托管实例</t-button
               ><t-button @click="open('add')"
                 ><PlusIcon />连接已有</t-button
@@ -368,6 +480,12 @@ onMounted(() => {
           </div>
           <div class="bar">
             <h3>实例列表</h3>
+            <t-button
+              v-if="admin && services.length"
+              variant="text"
+              @click="probe"
+              >检测连接</t-button
+            >
             <span class="spacer"></span
             ><t-input
               class="filter"
@@ -383,6 +501,7 @@ onMounted(() => {
                   <th>服务名称</th>
                   <th>连接地址</th>
                   <th>管理账号</th>
+                  <th v-if="admin">状态</th>
                   <th>类型</th>
                   <th>传输</th>
                   <th></th>
@@ -391,14 +510,14 @@ onMounted(() => {
               <tbody>
                 <tr v-for="s in selected">
                   <td>
-                    <b>{{ s._id }}</b
-                    ><small
+                    <b>{{ s._id }}</b><small
                       >{{ engines[s.engine] }} ·
                       {{ s.version.split(" ").slice(0, 2).join(" ") }}</small
                     >
                   </td>
                   <td>{{ s.host }}:{{ s.port }}</td>
                   <td>{{ s.user }}</td>
+                  <td v-if="admin">{{ liveStatus[s._id] || "未检测" }}</td>
                   <td>{{ s.managed ? "托管" : "外部连接" }}</td>
                   <td>{{ s.tls ? "TLS" : "未加密" }}</td>
                   <td>
@@ -428,6 +547,10 @@ onMounted(() => {
                 {{ t }}
               </button>
             </nav>
+            <div v-if="tab === '概览' && trend.length">
+              <div class="bar">每 15 秒刷新 <t-switch v-model="live" /></div>
+              <Trend :points="trend" />
+            </div>
             <div class="stats" v-if="tab === '概览'">
               <div class="card" v-for="(v, k) in info.metrics">
                 {{ k }}<strong>{{ v }}</strong>
@@ -436,7 +559,13 @@ onMounted(() => {
             <div class="bar">
               <template
                 v-if="
-                  ['数据库与表', '工作台', '备份恢复', '用户权限','慢查询'].includes(tab)
+                  [
+                    '数据库与表',
+                    '工作台',
+                    '备份恢复',
+                    '用户权限',
+                    '慢查询',
+                  ].includes(tab)
                 "
                 ><span>目标库</span
                 ><select v-model="db" @change="view()">
@@ -503,6 +632,18 @@ onMounted(() => {
           </template>
           <div class="bar">
             <h3>{{ visible.length }} 条记录</h3>
+            <template v-if="previewName"
+              ><span>{{ previewName }} · 前 100 行</span
+              ><t-button variant="outline" @click="view()"
+                >返回表列表</t-button
+              ></template
+            >
+            <t-button
+              v-if="admin && visible.length"
+              variant="outline"
+              @click="exportCSV"
+              >导出 CSV</t-button
+            >
             <span class="spacer"></span
             ><t-input
               class="filter"
@@ -530,6 +671,13 @@ onMounted(() => {
                       >删除成员</t-button
                     >
                     <template v-if="current._id && admin">
+                      <template v-if="tab === '数据库与表' && !previewName"
+                        ><t-button variant="text" @click="preview(r)"
+                          >预览</t-button
+                        ><t-button variant="text" @click="open('importCsv', r)"
+                          >导入 CSV</t-button
+                        ></template
+                      >
                       <template
                         v-if="tab === '用户权限' && (r.username || r.user)"
                         ><t-button
@@ -578,6 +726,14 @@ onMounted(() => {
       @close="drawer = ''"
     >
       <form v-if="drawer" @submit.prevent="submit">
+        <template v-if="drawer === 'importCsv'"
+          ><h3>追加到 {{ form.table }}</h3>
+          <p>
+            选择 UTF-8 文件，首行必须为列名，最多一万行。按文本读取，MongoDB
+            部分写入时不会回滚。
+          </p>
+          <input type="file" accept=".csv" @change="importFile"
+        /></template>
         <template v-if="['add', 'edit', 'host'].includes(drawer)">
           <label
             >服务名称<t-input v-model="form.id" :disabled="drawer === 'edit'"

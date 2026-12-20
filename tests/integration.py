@@ -65,6 +65,10 @@ for engine in ("mongo", "pg", "mysql"):
         op("query", query="create table items (n int)")
         op("query", query="insert into items values (3)")
     op("tables")
+    op("ping")
+    assert op("preview", table="items")[0]["n"] == 3
+    assert op("importCsv", table="items", csv="n\n4", confirm=id)["inserted"] == 1
+    assert len(op("preview", table="items")) == 2
     op("grant", role="write")
     op("privileges")
     op("revoke", role="write")
@@ -79,7 +83,9 @@ for engine in ("mongo", "pg", "mysql"):
     assert (
         op(
             "query",
-            query='{"find":"items"}' if engine == "mongo" else "select n from items",
+            query='{"find":"items"}'
+            if engine == "mongo"
+            else "select n from items order by n",
         )[0]["n"]
         == 3
     )
