@@ -1,0 +1,11 @@
+/target/
+/ui/dist/
+node_modules/
+.env*
+!.env.example
+__pycache__/
+*.pem
+*.key
+/data/
+/backups/
+/secrets/

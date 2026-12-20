@@ -1,0 +1,26 @@
+services:
+  niudb:
+    image: ghcr.io/steven754/niudb:latest
+    build: .
+    ports:
+      - "${BIND_IP:-127.0.0.1}:${PORT:-8099}:8099"
+    environment:
+      META_URI: ${META_URI:?Set META_URI in .env}
+      MASTER_KEY: ${MASTER_KEY:?Set MASTER_KEY in .env}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?Set ADMIN_PASSWORD in .env}
+    volumes:
+      - backups:/app/backups
+    restart: unless-stopped
+    init: true
+    read_only: true
+    tmpfs:
+      - /tmp:size=128M,mode=1777
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    healthcheck:
+      test: ["CMD","python3","-c","import urllib.request;urllib.request.urlopen('http://127.0.0.1:8099/health',timeout=4)"]
+      interval: 30s
+      timeout: 6s
+      retries: 3
+volumes:
+  backups:

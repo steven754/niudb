@@ -1,0 +1,13 @@
+services:
+  niudb:
+    environment:
+      ENABLE_DOCKER: "1"
+      MANAGED_NETWORK: niudb-managed
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    group_add:
+      - "${DOCKER_GID:?Set host Docker socket group ID}"
+    networks: [default,managed]
+networks:
+  managed:
+    name: niudb-managed
